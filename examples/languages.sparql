@@ -1,0 +1,15 @@
+PREFIX dbo: <http://dbpedia.org/ontology/>
+PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
+
+SELECT ?lang ?label WHERE {
+  {
+    SELECT ?lang ?label WHERE {
+      ?lang a dbo:ProgrammingLanguage ;
+            rdfs:label ?label .
+      FILTER(LANG(?label) = "en")
+    }
+    ORDER BY ?lang
+    LIMIT 25
+  }
+}
+ORDER BY ?lang
