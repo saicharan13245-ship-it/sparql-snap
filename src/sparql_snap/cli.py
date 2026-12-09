@@ -1,16 +1,25 @@
+from __future__ import annotations
+
 from pathlib import Path
 
 import click
 
-from sparql_snap.client import SparqlClient, SparqlClientError
+from sparql_snap import __version__
+from sparql_snap.client import DEFAULT_USER_AGENT, SparqlClient, SparqlClientError
 from sparql_snap.query import inspect_query, load_query
 from sparql_snap.writer import ResultWriter
 
-DEFAULT_ENDPOINT = "https://dbpedia.org/sparql"
-
 
 @click.command()
+@click.version_option(version=__version__)
 @click.argument("query_file", type=click.Path(exists=True, dir_okay=False, path_type=Path))
+@click.option(
+    "-e",
+    "--endpoint",
+    default="https://dbpedia.org/sparql",
+    show_default=True,
+    help="SPARQL 1.1 endpoint URL.",
+)
 @click.option(
     "-o",
     "--output",
@@ -19,16 +28,9 @@ DEFAULT_ENDPOINT = "https://dbpedia.org/sparql"
     help="Output file path.",
 )
 @click.option(
-    "-e",
-    "--endpoint",
-    default=DEFAULT_ENDPOINT,
-    show_default=True,
-    help="SPARQL 1.1 query endpoint URL.",
-)
-@click.option(
     "-f",
     "--format",
-    "output_format",
+    "fmt",
     type=click.Choice(["jsonl", "csv", "tsv"], case_sensitive=False),
     default="jsonl",
     show_default=True,
@@ -36,63 +38,79 @@ DEFAULT_ENDPOINT = "https://dbpedia.org/sparql"
 )
 @click.option(
     "--page-size",
-    type=click.IntRange(min=1),
     default=5000,
     show_default=True,
-    help="Rows per LIMIT/OFFSET page.",
+    type=click.IntRange(min=1),
+    help="Rows per page when auto-paginating.",
 )
 @click.option(
     "--delay",
-    type=click.FloatRange(min=0.0),
     default=0.5,
     show_default=True,
-    help="Delay in seconds between pages.",
-)
-@click.option(
-    "--max-retries",
-    type=click.IntRange(min=0),
-    default=3,
-    show_default=True,
-    help="Max retries on transient errors (0 to disable).",
+    type=click.FloatRange(min=0.0),
+    help="Seconds to wait between paginated requests.",
 )
 @click.option(
     "--timeout",
-    type=click.FloatRange(min=1.0),
     default=60.0,
     show_default=True,
-    help="HTTP timeout in seconds.",
+    type=click.FloatRange(min=1.0),
+    help="HTTP request timeout in seconds.",
+)
+@click.option(
+    "--max-retries",
+    default=3,
+    show_default=True,
+    type=click.IntRange(min=0),
+    help="Retries on transient HTTP/network errors.",
 )
 @click.option(
     "--user-agent",
-    default="sparql-snap/0.1.0",
+    default=DEFAULT_USER_AGENT,
     show_default=True,
-    help="User-Agent header sent to the endpoint.",
+    help="HTTP User-Agent header.",
+)
+@click.option(
+    "--allow-partial",
+    is_flag=True,
+    default=False,
+    help="Accept partial results when the endpoint returns a timeout (S1TAT) warning.",
 )
 def main(
     query_file: Path,
-    output: Path,
     endpoint: str,
-    output_format: str,
+    output: Path,
+    fmt: str,
     page_size: int,
     delay: float,
-    max_retries: int,
     timeout: float,
+    max_retries: int,
     user_agent: str,
+    allow_partial: bool,
 ) -> None:
-    """Run a SPARQL query with automatic pagination and stream results to disk."""
+    """Stream paginated SPARQL SELECT results to JSONL, CSV, or TSV."""
     try:
-        query_text = load_query(query_file)
-    except ValueError as exc:
+        query = load_query(query_file)
+        info = inspect_query(query)
+    except (OSError, ValueError) as exc:
         raise click.ClickException(str(exc)) from exc
 
-    info = inspect_query(query_text)
-    paginate = not info.has_limit_or_offset
-
+    paginate = True
     if info.has_limit_or_offset:
-        click.echo("Query already has LIMIT/OFFSET; running as a single request.", err=True)
+        paginate = False
+        click.echo(
+            "Info: Query already has LIMIT/OFFSET; disabling automatic pagination.",
+            err=True,
+        )
+    elif info.has_trailing_values:
+        paginate = False
+        click.echo(
+            "Warning: Query has a top-level VALUES clause; disabling automatic pagination.",
+            err=True,
+        )
     elif not info.has_order_by:
         click.echo(
-            "Warning: query has no ORDER BY; paginated results may duplicate or skip rows.",
+            "Warning: Query has no ORDER BY; paginated results may contain duplicates or gaps.",
             err=True,
         )
 
@@ -104,20 +122,27 @@ def main(
         user_agent=user_agent,
     )
 
+    total_rows = 0
     try:
-        with ResultWriter(output, fmt=output_format) as writer:
-            for page_num, page in enumerate(
-                client.iter_pages(info.text, page_size=page_size, paginate=paginate),
+        with ResultWriter(output, fmt=fmt.lower()) as writer:
+            for idx, page in enumerate(
+                client.iter_pages(
+                    query,
+                    page_size=page_size,
+                    paginate=paginate,
+                    **({"allow_partial": True} if allow_partial else {}),
+                ),
                 start=1,
             ):
-                written = writer.write_page(page.variables, page.bindings)
                 for warning in page.warnings:
                     click.echo(f"Warning: {warning}", err=True)
+                writer.write_page(page.variables, page.bindings)
+                total_rows += len(page.bindings)
                 click.echo(
-                    f"Page {page_num}: +{written} rows (total: {writer.rows_written})",
+                    f"Page {idx}: +{len(page.bindings)} rows (total: {total_rows})",
                     err=True,
                 )
-    except SparqlClientError as exc:
+    except (SparqlClientError, OSError, ValueError) as exc:
         raise click.ClickException(str(exc)) from exc
 
-    click.echo(f"Done. Wrote {writer.rows_written} rows to {output}")
+    click.echo(f"Done. Wrote {total_rows} rows to {output}", err=True)
